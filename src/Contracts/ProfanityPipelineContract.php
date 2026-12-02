@@ -3,6 +3,8 @@
 namespace ApiMedia\Profanity\Contracts;
 
 /**
+ * @internal
+ *
  * Contract for profanity processing pipelines.
  *
  * Pipelines process text through ordered stages, where output of one

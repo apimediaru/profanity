@@ -1,10 +1,10 @@
 <?php
 
-namespace ApiMedia\Profanity;
+namespace ApiMedia\Profanity\Dictionaries;
 
 use ApiMedia\Profanity\Contracts\ProfanityDictionaryContract;
 
-class ProfanityDictionary implements ProfanityDictionaryContract
+class RussianDictionary implements ProfanityDictionaryContract
 {
     /**
      * Get profanity words list

@@ -2,6 +2,7 @@
 
 namespace ApiMedia\Profanity\Contracts;
 
+/** @internal */
 interface ProfanityNormalizerContract
 {
     /**
@@ -9,12 +10,6 @@ interface ProfanityNormalizerContract
      * Converts various obfuscation techniques to standard cyrillic text.
      */
     public function normalize(string $text): string;
-
-    /**
-     * Normalize text and return position mapping.
-     * Returns [normalizedText, positionMap] where positionMap[normalizedIndex] = originalIndex.
-     */
-    public function normalizeWithMap(string $text): array;
 
     /**
      * Normalize character-level obfuscation (homoglyphs, case)

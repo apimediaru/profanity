@@ -3,10 +3,12 @@
 namespace ApiMedia\Profanity;
 
 use ApiMedia\Profanity\Contracts\ProfanityNormalizerContract;
+use ApiMedia\Profanity\Internal\Pcre;
+use InvalidArgumentException;
 
-class ProfanityNormalizer implements ProfanityNormalizerContract
+final class ProfanityNormalizer implements ProfanityNormalizerContract
 {
-    private static array $charMap = [
+    private const array CHAR_MAP = [
         'а' => ['a', '@', '4', 'α'],
         'б' => ['6', 'b', 'ß', 'ϐ'],
         'в' => ['v', 'w', 'β'],
@@ -40,68 +42,80 @@ class ProfanityNormalizer implements ProfanityNormalizerContract
         'й' => ['j', 'y', 'u', 'ĭ', 'ј'],
     ];
 
-    private static ?array $flatMap = null;
+    /** @var array{array<string, string>, array<string, string>}|null */
+    private static ?array $defaultMaps = null;
 
-    private static ?array $multiReplacements = null;
+    /** @var array<string, string> */
+    private readonly array $flatMap;
 
-    private static ?string $multiPattern = null;
+    /** @var array<string, string> */
+    private readonly array $multiReplacements;
 
-    public function __construct()
+    private readonly ?string $multiPattern;
+
+    /** @param array<string|int, list<string>> $extraCharMap */
+    public function __construct(array $extraCharMap = [], bool $replaceBuiltInMap = false)
     {
-        if (self::$flatMap === null) {
-            $this->buildMaps();
+        [$single, $multi] = $replaceBuiltInMap ? [[], []] : (self::$defaultMaps ??= self::buildMaps(self::CHAR_MAP));
+        [$extraSingle, $extraMulti] = self::buildMaps($extraCharMap);
+
+        $this->flatMap = $extraSingle + $single;
+        $multi = $extraMulti + $multi;
+        uksort($multi, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+        $this->multiReplacements = $multi;
+
+        $parts = array_map(static fn (string $alias): string => preg_quote($alias, '/'), array_keys($multi));
+        $this->multiPattern = $parts === [] ? null : '/('.implode('|', $parts).')/u';
+
+        if ($extraMulti !== [] && $this->multiPattern !== null && ($error = Pcre::regexError($this->multiPattern)) !== null) {
+            throw new InvalidArgumentException('Cannot compile normalizer aliases: '.$error);
         }
     }
 
-    private function buildMaps(): void
+    /**
+     * @param  array<mixed>  $charMap
+     * @return array{array<string, string>, array<string, string>}
+     */
+    private static function buildMaps(array $charMap): array
     {
-        $multiEntries = [];
+        $single = [];
+        $multi = [];
 
-        foreach (self::$charMap as $letter => $variants) {
+        foreach ($charMap as $letter => $variants) {
+            $letter = (string) $letter;
+            if (! mb_check_encoding($letter, 'UTF-8') || mb_strlen(mb_strtolower($letter, 'UTF-8'), 'UTF-8') !== 1) {
+                throw new InvalidArgumentException('A normalizer map key must be one UTF-8 character after lowercasing.');
+            }
+
+            if (! is_array($variants) || ! array_is_list($variants) || $variants === []) {
+                throw new InvalidArgumentException('Normalizer aliases must be a non-empty list of strings.');
+            }
+
+            $letter = mb_strtolower($letter, 'UTF-8');
             foreach ($variants as $variant) {
-                $variantLower = mb_strtolower($variant);
+                if (! is_string($variant) || $variant === '' || ! mb_check_encoding($variant, 'UTF-8')) {
+                    throw new InvalidArgumentException('A normalizer alias must be a non-empty UTF-8 string.');
+                }
 
-                if (mb_strlen($variant) > 1) {
-                    $multiEntries[] = [
-                        'original' => $variantLower,
-                        'quoted' => preg_quote($variantLower, '/'),
-                        'letter' => $letter,
-                    ];
-                } elseif (! isset(self::$flatMap[$variantLower])) {
-                    self::$flatMap[$variantLower] = $letter;
+                $alias = mb_strtolower($variant, 'UTF-8');
+                if (mb_strlen($alias, 'UTF-8') > 1) {
+                    $multi[$alias] = $letter;
+                } else {
+                    $single[$alias] ??= $letter;
                 }
             }
         }
 
-        if (! empty($multiEntries)) {
-            usort($multiEntries, fn ($a, $b) => mb_strlen($b['original']) <=> mb_strlen($a['original']));
-            self::$multiReplacements = array_column($multiEntries, 'letter', 'original');
-            self::$multiPattern = '/('.implode('|', array_column($multiEntries, 'quoted')).')/u';
-        }
+        return [$single, $multi];
     }
 
+    /** @internal */
     public function normalize(string $text): string
     {
-        $text = mb_strtolower($text);
-        $text = $this->replaceMultiCharPatterns($text);
-        $text = $this->replaceSingleChars($text);
-        $text = $this->removeInternalDelimiters($text);
-        $text = $this->collapseRepeats($text);
-
-        return $text;
+        return $this->collapseRepeats($this->removeInternalDelimiters($this->normalizeCharsOnly($text)));
     }
 
-    public function normalizeWithMap(string $text): array
-    {
-        [$normalized, $ranges] = $this->normalizeCharsWithMap($text);
-        $chars = mb_str_split($normalized);
-        $positionMap = array_column($ranges, 0);
-        [$chars, $positionMap] = $this->removeInternalDelimitersWithMap($chars, $positionMap);
-        [$chars, $positionMap] = $this->collapseRepeatsWithMap($chars, $positionMap);
-
-        return [implode('', $chars), $positionMap];
-    }
-
+    /** @internal */
     public function normalizeCharsWithMap(string $text): array
     {
         $lowercase = mb_strtolower($text);
@@ -118,9 +132,12 @@ class ProfanityNormalizer implements ProfanityNormalizerContract
             }
         }
 
-        $parts = self::$multiPattern === null
+        $parts = $this->multiPattern === null
             ? [$lowercase]
-            : preg_split(self::$multiPattern, $lowercase, -1, PREG_SPLIT_DELIM_CAPTURE);
+            : Pcre::checked(
+                preg_split($this->multiPattern, $lowercase, -1, PREG_SPLIT_DELIM_CAPTURE),
+                'Normalizing character sequences',
+            );
         $normalized = '';
         $ranges = [];
         $offset = 0;
@@ -128,8 +145,8 @@ class ProfanityNormalizer implements ProfanityNormalizerContract
         foreach ($parts as $index => $part) {
             if ($index % 2 === 1) {
                 $last = $offset + mb_strlen($part) - 1;
-                $replacement = self::$multiReplacements[$part];
-                $normalized .= self::$flatMap[$replacement] ?? $replacement;
+                $replacement = $this->multiReplacements[$part];
+                $normalized .= $this->flatMap[$replacement] ?? $replacement;
                 $ranges[] = [$sourcePositions[$offset] ?? $offset, ($sourcePositions[$last] ?? $last) + 1];
                 $offset = $last + 1;
 
@@ -138,7 +155,7 @@ class ProfanityNormalizer implements ProfanityNormalizerContract
 
             foreach (mb_str_split($part) as $char) {
                 $source = $sourcePositions[$offset] ?? $offset;
-                $normalized .= self::$flatMap[$char] ?? $char;
+                $normalized .= $this->flatMap[$char] ?? $char;
                 $ranges[] = [$source, $source + 1];
                 $offset++;
             }
@@ -147,76 +164,21 @@ class ProfanityNormalizer implements ProfanityNormalizerContract
         return [$normalized, $ranges];
     }
 
+    /** @internal */
     public function normalizeCharsOnly(string $text): string
     {
-        $text = mb_strtolower($text);
-        $text = $this->replaceMultiCharPatterns($text);
+        $text = strtr(mb_strtolower($text), $this->multiReplacements);
 
-        return $this->replaceSingleChars($text);
-    }
-
-    private function replaceSingleChars(string $text): string
-    {
-        $chars = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY);
-
-        return implode('', array_map(
-            fn ($char) => self::$flatMap[$char] ?? $char,
-            $chars
-        ));
-    }
-
-    private function replaceMultiCharPatterns(string $text): string
-    {
-        if (empty(self::$multiPattern)) {
-            return $text;
-        }
-
-        return preg_replace_callback(
-            self::$multiPattern,
-            fn ($matches) => self::$multiReplacements[$matches[1]] ?? $matches[0],
-            $text
-        );
+        return strtr($text, $this->flatMap);
     }
 
     private function removeInternalDelimiters(string $text): string
     {
-        return preg_replace('/[\s\.\-_,]+/', '', $text);
-    }
-
-    private function removeInternalDelimitersWithMap(array $chars, array $positionMap): array
-    {
-        $result = [];
-        $newMap = [];
-
-        foreach ($chars as $i => $char) {
-            if (! preg_match('/[\s.\-_,]/u', $char)) {
-                $result[] = $char;
-                $newMap[] = $positionMap[$i];
-            }
-        }
-
-        return [$result, $newMap];
+        return Pcre::checked(preg_replace('/[\s\.\-_,]+/', '', $text), 'Removing delimiters');
     }
 
     private function collapseRepeats(string $text): string
     {
-        return preg_replace('/(.)\1+/u', '$1', $text);
-    }
-
-    private function collapseRepeatsWithMap(array $chars, array $positionMap): array
-    {
-        $result = [];
-        $newMap = [];
-        $prevChar = null;
-
-        foreach ($chars as $i => $char) {
-            if ($char !== $prevChar) {
-                $result[] = $char;
-                $newMap[] = $positionMap[$i];
-                $prevChar = $char;
-            }
-        }
-
-        return [$result, $newMap];
+        return Pcre::checked(preg_replace('/(.)\1+/u', '$1', $text), 'Collapsing repeated characters');
     }
 }

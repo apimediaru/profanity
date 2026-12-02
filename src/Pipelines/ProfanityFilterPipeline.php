@@ -3,175 +3,116 @@
 namespace ApiMedia\Profanity\Pipelines;
 
 use ApiMedia\Profanity\Contracts\ProfanityDictionaryContract;
+use ApiMedia\Profanity\Contracts\ProfanityFilterContract;
 use ApiMedia\Profanity\Contracts\ProfanityNormalizerContract;
 use ApiMedia\Profanity\Contracts\ProfanityPipelineContract;
-use ApiMedia\Profanity\Filters\ProfanityPatternFilter;
-use ApiMedia\Profanity\Filters\ProfanityRootFilter;
-use ApiMedia\Profanity\Filters\ProfanityWordFilter;
+use ApiMedia\Profanity\Internal\Pcre;
+use ApiMedia\Profanity\Internal\Text;
+use ApiMedia\Profanity\Internal\Wildcard;
+use Closure;
 
 /**
  * Pipeline for filtering profanity at the word/token level.
  *
- * This pipeline tokenizes the text, marks exception words centrally,
+ * This pipeline tokenizes the text, skips allowed tokens,
  * then runs tokens through a sequence of filters: Word → Pattern → Root.
  *
  * The order encodes a performance/precision tradeoff:
  * - ProfanityWordFilter: Exact dictionary matches (cheapest, most precise)
  * - ProfanityPatternFilter: Obfuscation patterns like "х*й" (moderate cost)
  * - ProfanityRootFilter: Substring matching (most expensive, most permissive)
+ *
+ * @internal
  */
-class ProfanityFilterPipeline implements ProfanityPipelineContract
+final class ProfanityFilterPipeline implements ProfanityPipelineContract
 {
-    private ProfanityWordFilter $wordFilter;
+    /** @var array<string, true> */
+    private array $exactExceptions = [];
 
-    private ProfanityPatternFilter $patternFilter;
+    /** @var list<Wildcard> */
+    private array $wildcardExceptions = [];
 
-    private ProfanityRootFilter $rootFilter;
-
+    /** @param list<ProfanityFilterContract> $filters */
     public function __construct(
         private ProfanityNormalizerContract $normalizer,
-        private ProfanityDictionaryContract $dictionary
+        ProfanityDictionaryContract $dictionary,
+        private array $filters,
+        private int $maxPatternTokenLength,
+        private ?Closure $mask = null,
     ) {
-        // Inline filter creation for simplicity
-        $this->wordFilter = new ProfanityWordFilter($normalizer, $dictionary);
-        $this->patternFilter = new ProfanityPatternFilter($dictionary);
-        $this->rootFilter = new ProfanityRootFilter($normalizer, $dictionary);
+        foreach ($dictionary->getExceptions() as $exception) {
+            $exception = trim($exception);
+
+            if (str_contains($exception, '*')) {
+                $this->wildcardExceptions[] = new Wildcard($exception, anchored: true);
+            } else {
+                $normalized = $this->normalizeExactException($exception);
+
+                if ($normalized !== '') {
+                    $this->exactExceptions[$normalized] = true;
+                }
+            }
+        }
     }
 
-    public function process(string $text): string
+    public function process(string $text, ?Closure $mask = null): string
     {
-        if (empty($text)) {
+        if ($text === '' || ! Pcre::checked(
+            preg_match_all('/['.Text::TOKEN_CHARACTERS.']+/u', $text, $matches, PREG_OFFSET_CAPTURE),
+            'Tokenizing text',
+        )) {
             return $text;
         }
 
-        // Tokenize once
-        $tokens = $this->tokenize($text);
+        $mask ??= $this->mask ?? Text::asteriskMask(...);
+        $tokens = $matches[0];
+        $result = substr($text, 0, $tokens[0][1]);
 
-        // Mark exceptions centrally to avoid redundant checks in each filter
-        $tokens = $this->markExceptions($tokens);
+        foreach ($tokens as $index => [$word, $offset]) {
+            $end = $offset + strlen($word);
+            $nextStart = $tokens[$index + 1][1] ?? strlen($text);
+            $delimiter = substr($text, $end, $nextStart - $end);
 
-        // Process tokens through filter sequence
-        $result = '';
+            // Preserve asterisk-only tokens already present in the input.
+            if (strspn($word, '*') !== strlen($word) && ! $this->isAllowed($word)) {
+                foreach ($this->filters as $filter) {
+                    if ($filter->check($word)) {
+                        $word = $mask($word);
 
-        foreach ($tokens as $token) {
-            if ($this->shouldSkipToken($token)) {
-                $result .= $token['word'].$token['delimiter'];
-
-                continue;
+                        break;
+                    }
+                }
             }
 
-            // Run through filter pipeline: Word → Pattern → Root
-            $isProfanity = $this->wordFilter->check($token)
-                || $this->patternFilter->check($token)
-                || $this->rootFilter->check($token);
-
-            if ($isProfanity) {
-                $result .= str_repeat('*', mb_strlen($token['word'])).$token['delimiter'];
-            } else {
-                $result .= $token['word'].$token['delimiter'];
-            }
+            $result .= $word.$delimiter;
         }
 
         return $result;
     }
 
-    /**
-     * Tokenize text into word/delimiter pairs.
-     *
-     * @return list<array{word: string, delimiter: string, isException: bool}>
-     */
-    private function tokenize(string $text): array
+    private function isAllowed(string $word): bool
     {
-        $tokens = [];
-        $currentWord = '';
-        $currentDelimiter = '';
-        $length = mb_strlen($text);
-
-        for ($i = 0; $i < $length; $i++) {
-            $char = mb_substr($text, $i, 1);
-
-            if (preg_match('/[\p{L}\p{N}@#%!*$]/u', $char)) {
-                if ($currentDelimiter !== '') {
-                    $tokens[] = [
-                        'word' => $currentWord,
-                        'delimiter' => $currentDelimiter,
-                        'isException' => false,
-                    ];
-                    $currentWord = '';
-                    $currentDelimiter = '';
-                }
-                $currentWord .= $char;
-            } else {
-                $currentDelimiter .= $char;
-            }
-        }
-
-        if ($currentWord !== '' || $currentDelimiter !== '') {
-            $tokens[] = [
-                'word' => $currentWord,
-                'delimiter' => $currentDelimiter,
-                'isException' => false,
-            ];
-        }
-
-        return $tokens;
-    }
-
-    /**
-     * Mark exception words in tokens.
-     * Centralized here to avoid redundant checks in each filter.
-     *
-     * @param  list<array{word: string, delimiter: string, isException: bool}>  $tokens
-     * @return list<array{word: string, delimiter: string, isException: bool}>
-     */
-    private function markExceptions(array $tokens): array
-    {
-        $exceptions = array_flip($this->dictionary->getExceptions());
-
-        foreach ($tokens as &$token) {
-            if (empty($token['word'])) {
-                continue;
-            }
-
-            // Skip already censored tokens
-            if (preg_match('/^\*+$/u', $token['word'])) {
-                continue;
-            }
-
-            $normalized = $this->normalizer->normalize($token['word']);
-
-            if (empty($normalized)) {
-                continue;
-            }
-
-            if (isset($exceptions[$normalized])) {
-                $token['isException'] = true;
-            }
-        }
-
-        return $tokens;
-    }
-
-    /**
-     * Check if token should be skipped (empty, exception, or already censored).
-     *
-     * @param  array{word: string, delimiter: string, isException: bool}  $token
-     */
-    private function shouldSkipToken(array $token): bool
-    {
-        if (empty($token['word'])) {
+        if ($this->exactExceptions !== [] && isset($this->exactExceptions[$this->normalizeExactException($word)])) {
             return true;
         }
 
-        if ($token['isException']) {
-            return true;
+        if ($this->wildcardExceptions === [] || mb_strlen($word, 'UTF-8') > $this->maxPatternTokenLength) {
+            return false;
         }
 
-        // Skip already censored tokens
-        if (preg_match('/^\*+$/u', $token['word'])) {
-            return true;
+        $folded = Wildcard::fold($word);
+
+        foreach ($this->wildcardExceptions as $wildcard) {
+            if ($wildcard->matches($folded)) {
+                return true;
+            }
         }
 
         return false;
+    }
+
+    private function normalizeExactException(string $word): string
+    {
+        return $this->normalizer->normalize(trim($word, Text::TOKEN_SYMBOLS));
     }
 }

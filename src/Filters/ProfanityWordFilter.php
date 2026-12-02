@@ -11,8 +11,10 @@ use ApiMedia\Profanity\Contracts\ProfanityNormalizerContract;
  *
  * Checks if normalized words exist in the profanity dictionary.
  * Uses hash map (array_flip) for O(1) lookup performance.
+ *
+ * @internal
  */
-class ProfanityWordFilter implements ProfanityFilterContract
+final class ProfanityWordFilter implements ProfanityFilterContract
 {
     /** @var array<string, int> */
     private array $wordSet;
@@ -29,27 +31,14 @@ class ProfanityWordFilter implements ProfanityFilterContract
         ));
     }
 
-    /**
-     * Check if a word is profanity by exact match.
-     *
-     * @param  array{word: string, delimiter: string, isException: bool}  $token
-     */
-    public function check(array $token): bool
+    public function check(string $word): bool
     {
-        if ($token['isException'] || empty($token['word'])) {
+        if ($word === '') {
             return false;
         }
 
-        $normalized = $this->normalizer->normalize($token['word']);
+        $normalized = $this->normalizer->normalize($word);
 
         return isset($this->wordSet[$normalized]);
-    }
-
-    /**
-     * Filter entire text (not used in pipeline, use check() instead).
-     */
-    public function filter(string $text): string
-    {
-        return $text;
     }
 }
