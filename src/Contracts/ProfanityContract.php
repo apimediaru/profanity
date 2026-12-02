@@ -1,0 +1,16 @@
+<?php
+
+namespace ApiMedia\Profanity\Contracts;
+
+interface ProfanityContract
+{
+    /**
+     * Filter text by replacing profanity with asterisks
+     */
+    public function filter(string $text): string;
+
+    /**
+     * Check if text contains profanity
+     */
+    public function contains(string $text): bool;
+}

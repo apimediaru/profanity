@@ -1,0 +1,39 @@
+{
+    "name": "apimediaru/profanity",
+    "description": "Russian text profanity filter with extensible word, phrase, wildcard and regex rules.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "ext-mbstring": "*"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.29",
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^12.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "ApiMedia\\Profanity\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "ApiMedia\\Profanity\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "lint": "pint --test",
+        "format": "pint",
+        "analyse": "phpstan analyse"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "keywords": [
+        "profanity",
+        "moderation",
+        "russian"
+    ]
+}
