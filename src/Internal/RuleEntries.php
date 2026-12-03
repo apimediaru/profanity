@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ApiMedia\Profanity\Internal;
 
 use ApiMedia\Profanity\ProfanityPatternType;
+use ApiMedia\Profanity\ProfanityRuleReference;
 
 /** @internal */
 final class RuleEntries
@@ -64,6 +65,23 @@ final class RuleEntries
         };
 
         return [$kind, $value, $type];
+    }
+
+    /** @param string|array<mixed> $original */
+    public static function describe(string $kind, string|array $original): ProfanityRuleReference
+    {
+        $entry = match (true) {
+            is_array($original) => $original,
+            $kind === 'wildcards', $kind === 'wildcardExceptions' => ['pattern_type' => 'wildcard', 'pattern' => $original],
+            default => self::fromDictionary($kind, $original),
+        };
+        $type = $entry['pattern_type'];
+
+        return new ProfanityRuleReference(
+            $type instanceof ProfanityPatternType ? $type : ProfanityPatternType::from($type),
+            $entry['pattern'],
+            $original,
+        );
     }
 
     public static function dictionaryShapeError(string $kind, string $pattern): ?string

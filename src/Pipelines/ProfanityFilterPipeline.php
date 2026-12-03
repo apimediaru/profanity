@@ -3,9 +3,12 @@
 namespace ApiMedia\Profanity\Pipelines;
 
 use ApiMedia\Profanity\Contracts\ProfanityDictionaryContract;
-use ApiMedia\Profanity\Contracts\ProfanityFilterContract;
 use ApiMedia\Profanity\Contracts\ProfanityNormalizerContract;
 use ApiMedia\Profanity\Contracts\ProfanityPipelineContract;
+use ApiMedia\Profanity\Filters\ProfanityPatternFilter;
+use ApiMedia\Profanity\Filters\ProfanityRootFilter;
+use ApiMedia\Profanity\Filters\ProfanityWordFilter;
+use ApiMedia\Profanity\Internal\HitCollector;
 use ApiMedia\Profanity\Internal\Pcre;
 use ApiMedia\Profanity\Internal\Text;
 use ApiMedia\Profanity\Internal\Wildcard;
@@ -29,24 +32,25 @@ final class ProfanityFilterPipeline implements ProfanityPipelineContract
     /** @var array<string, true> */
     private array $exactExceptions = [];
 
-    /** @var list<Wildcard> */
+    /** @var array<Wildcard> */
     private array $wildcardExceptions = [];
 
-    /** @param list<ProfanityFilterContract> $filters */
     public function __construct(
         private ProfanityNormalizerContract $normalizer,
         ProfanityDictionaryContract $dictionary,
-        private array $filters,
+        private ProfanityWordFilter $words,
+        private ProfanityPatternFilter $patterns,
+        private ProfanityRootFilter $roots,
         private int $maxPatternTokenLength,
-        private ?Closure $mask = null,
+        private string|Closure|null $mask = null,
     ) {
         foreach ($dictionary->getExceptions() as $exception) {
             $exception = trim($exception);
 
             if (str_contains($exception, '*')) {
-                $this->wildcardExceptions[] = new Wildcard($exception, anchored: true);
+                $this->wildcardExceptions[$exception] = new Wildcard($exception, anchored: true);
             } else {
-                $normalized = $this->normalizeExactException($exception);
+                $normalized = Text::normalizeException($this->normalizer, $exception);
 
                 if ($normalized !== '') {
                     $this->exactExceptions[$normalized] = true;
@@ -55,17 +59,15 @@ final class ProfanityFilterPipeline implements ProfanityPipelineContract
         }
     }
 
-    public function process(string $text, ?Closure $mask = null): string
+    public function process(string $text, ?Closure $mask = null, ?HitCollector $sink = null, int $position = 0): string
     {
-        if ($text === '' || ! Pcre::checked(
-            preg_match_all('/['.Text::TOKEN_CHARACTERS.']+/u', $text, $matches, PREG_OFFSET_CAPTURE),
-            'Tokenizing text',
-        )) {
+        $tokens = self::tokens($text);
+        if ($tokens === []) {
             return $text;
         }
 
-        $mask ??= $this->mask ?? Text::asteriskMask(...);
-        $tokens = $matches[0];
+        $mask ??= Text::masker($this->mask);
+        $previousOffset = 0;
         $result = substr($text, 0, $tokens[0][1]);
 
         foreach ($tokens as $index => [$word, $offset]) {
@@ -74,13 +76,23 @@ final class ProfanityFilterPipeline implements ProfanityPipelineContract
             $delimiter = substr($text, $end, $nextStart - $end);
 
             // Preserve asterisk-only tokens already present in the input.
-            if (strspn($word, '*') !== strlen($word) && ! $this->isAllowed($word)) {
-                foreach ($this->filters as $filter) {
-                    if ($filter->check($word)) {
-                        $word = $mask($word);
+            if (strspn($word, '*') !== strlen($word)) {
+                $sink?->startToken();
+                $exceptionWord = $this->exactExceptions === [] ? null : trim($word, Text::TOKEN_SYMBOLS);
+                $exceptionKey = $exceptionWord === null ? null : $this->normalizer->normalize($exceptionWord);
+                $blocked = ! $this->isAllowed($word, $exceptionKey, $sink) && (
+                    $this->words->check($word, $sink, $exceptionWord === $word ? $exceptionKey : null)
+                    || $this->patterns->check($word, $sink)
+                    || $this->roots->check($word, $sink)
+                );
 
-                        break;
-                    }
+                if ($sink !== null) {
+                    $position += mb_strlen(substr($text, $previousOffset, $offset - $previousOffset), 'UTF-8');
+                    $previousOffset = $offset;
+                    $this->inspect($word, $sink, $position, maskedByPhrase: false, blocked: $blocked);
+                }
+                if ($blocked) {
+                    $word = $mask($word);
                 }
             }
 
@@ -90,10 +102,62 @@ final class ProfanityFilterPipeline implements ProfanityPipelineContract
         return $result;
     }
 
-    private function isAllowed(string $word): bool
+    public function inspectMasked(string $text, int $position, HitCollector $sink): void
     {
-        if ($this->exactExceptions !== [] && isset($this->exactExceptions[$this->normalizeExactException($word)])) {
-            return true;
+        $previousOffset = 0;
+        foreach (self::tokens($text) as [$word, $offset]) {
+            $position += mb_strlen(substr($text, $previousOffset, $offset - $previousOffset), 'UTF-8');
+            $previousOffset = $offset;
+            if (strspn($word, '*') !== strlen($word)) {
+                $sink->startToken();
+                $this->inspect($word, $sink, $position, maskedByPhrase: true, blocked: false);
+            }
+        }
+    }
+
+    /** @return list<array{string, int}> */
+    private static function tokens(string $text): array
+    {
+        if ($text === '' || ! Pcre::checked(
+            preg_match_all('/['.Text::TOKEN_CHARACTERS.']+/u', $text, $matches, PREG_OFFSET_CAPTURE),
+            'Tokenizing text',
+        )) {
+            return [];
+        }
+
+        return $matches[0];
+    }
+
+    private function inspect(string $word, HitCollector $sink, int $position, bool $maskedByPhrase, bool $blocked): void
+    {
+        $exceptionKey = Text::normalizeException($this->normalizer, $word);
+        $this->isAllowed($word, $exceptionKey, $sink, $sink->tokenRule(...));
+        $sink->tokenRule('exceptions', $exceptionKey, $exceptionKey, excluded: true);
+
+        if (mb_strlen($word, 'UTF-8') <= $this->maxPatternTokenLength) {
+            $folded = Wildcard::fold($word);
+            foreach ($sink->excludedKeys('wildcardExceptions') as $pattern) {
+                if (new Wildcard($pattern, anchored: true)->matches($folded)) {
+                    $sink->tokenRule('wildcardExceptions', $pattern, $folded, excluded: true);
+                }
+            }
+        }
+
+        $this->words->inspect($word, $sink);
+        $this->patterns->inspect($word, $sink);
+        $this->roots->inspect($word, $sink);
+        $sink->finishToken($position, $position + mb_strlen($word, 'UTF-8'), $maskedByPhrase, $blocked);
+    }
+
+    private function isAllowed(string $word, ?string $exceptionKey, ?HitCollector $sink, ?Closure $record = null): bool
+    {
+        if ($exceptionKey !== null && isset($this->exactExceptions[$exceptionKey])) {
+            if ($record === null) {
+                $sink?->decide('exceptions', $exceptionKey, $exceptionKey);
+
+                return true;
+            }
+            $record('exceptions', $exceptionKey, $exceptionKey);
         }
 
         if ($this->wildcardExceptions === [] || mb_strlen($word, 'UTF-8') > $this->maxPatternTokenLength) {
@@ -102,17 +166,17 @@ final class ProfanityFilterPipeline implements ProfanityPipelineContract
 
         $folded = Wildcard::fold($word);
 
-        foreach ($this->wildcardExceptions as $wildcard) {
+        foreach ($this->wildcardExceptions as $pattern => $wildcard) {
             if ($wildcard->matches($folded)) {
-                return true;
+                if ($record === null) {
+                    $sink?->decide('wildcardExceptions', (string) $pattern, $folded);
+
+                    return true;
+                }
+                $record('wildcardExceptions', (string) $pattern, $folded);
             }
         }
 
         return false;
-    }
-
-    private function normalizeExactException(string $word): string
-    {
-        return $this->normalizer->normalize(trim($word, Text::TOKEN_SYMBOLS));
     }
 }

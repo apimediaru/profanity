@@ -5,6 +5,7 @@ namespace ApiMedia\Profanity\Filters;
 use ApiMedia\Profanity\Contracts\ProfanityDictionaryContract;
 use ApiMedia\Profanity\Contracts\ProfanityFilterContract;
 use ApiMedia\Profanity\Contracts\ProfanityNormalizerContract;
+use ApiMedia\Profanity\Internal\HitCollector;
 
 /** @internal Filter for literal roots within a normalized token. */
 final class ProfanityRootFilter implements ProfanityFilterContract
@@ -20,17 +21,35 @@ final class ProfanityRootFilter implements ProfanityFilterContract
         $this->roots = array_values(array_unique(array_filter($roots, static fn (string $root): bool => $root !== '')));
     }
 
-    public function check(string $word): bool
+    public function check(string $word, ?HitCollector $sink = null): bool
     {
         if ($word === '' || $this->roots === []) {
             return false;
         }
 
-        $normalized = $this->normalizer->normalize($word);
+        return $this->matchRoots($this->normalizer->normalize($word), $this->roots, $sink);
+    }
 
-        foreach ($this->roots as $root) {
+    public function inspect(string $word, HitCollector $sink): void
+    {
+        $normalized = $this->normalizer->normalize($word);
+        $this->matchRoots($normalized, $this->roots, $sink, $sink->tokenRule(...));
+        $excluded = array_values(array_filter($sink->excludedKeys('roots'), static fn (string $root): bool => $root !== ''));
+        $this->matchRoots($normalized, $excluded, $sink,
+            static fn (string $kind, string $key, string $normalized) => $sink->tokenRule($kind, $key, $normalized, excluded: true));
+    }
+
+    /** @param list<string> $roots */
+    private function matchRoots(string $normalized, array $roots, ?HitCollector $sink, ?\Closure $record = null): bool
+    {
+        foreach ($roots as $root) {
             if (str_contains($normalized, $root)) {
-                return true;
+                if ($record === null) {
+                    $sink?->decide('roots', $root, $normalized);
+
+                    return true;
+                }
+                $record('roots', $root, $normalized);
             }
         }
 

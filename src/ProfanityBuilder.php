@@ -12,6 +12,8 @@ use ApiMedia\Profanity\Filters\ProfanityPatternFilter;
 use ApiMedia\Profanity\Filters\ProfanityRootFilter;
 use ApiMedia\Profanity\Filters\ProfanityWordFilter;
 use ApiMedia\Profanity\Internal\RuleEntries;
+use ApiMedia\Profanity\Internal\RuleRows;
+use ApiMedia\Profanity\Internal\RuleSnapshot;
 use ApiMedia\Profanity\Internal\Text;
 use ApiMedia\Profanity\Pipelines\ProfanityFilterPipeline;
 use ApiMedia\Profanity\Pipelines\ProfanityPhrasePipeline;
@@ -19,12 +21,16 @@ use Closure;
 use InvalidArgumentException;
 use UnexpectedValueException;
 
+/**
+ * @phpstan-import-type Origins from RuleSnapshot
+ * @phpstan-import-type Groups from RuleSnapshot
+ */
 final class ProfanityBuilder
 {
     /** @var array<array{ProfanityDictionaryContract|list<mixed>, ?callable}> */
     private array $sources = [];
 
-    /** @var array<string, array<string, true>> */
+    /** @var array<string, array<string, string>> */
     private array $excluded = [];
 
     /** @var list<array{array<mixed>, ?callable}> */
@@ -32,7 +38,7 @@ final class ProfanityBuilder
 
     private ?ProfanityNormalizer $normalizer = null;
 
-    private ?Closure $mask = null;
+    private string|Closure|null $mask = null;
 
     private ?Closure $matchErrorHandler = null;
 
@@ -67,7 +73,7 @@ final class ProfanityBuilder
                     throw new InvalidArgumentException("Excluded $kind entries must be strings.");
                 }
 
-                $excluded[$kind][self::exclusionKey($kind, $value)] = true;
+                $excluded[$kind][self::exclusionKey($kind, $value)] = $value;
             }
         }
 
@@ -105,7 +111,7 @@ final class ProfanityBuilder
                 return $result;
             };
         } elseif (mb_check_encoding($mask, 'UTF-8') && mb_strlen($mask, 'UTF-8') === 1) {
-            $this->mask = static fn (string $original): string => str_repeat($mask, mb_strlen($original, 'UTF-8'));
+            $this->mask = $mask;
         } else {
             throw new InvalidArgumentException('A mask must be a single UTF-8 character or a Closure.');
         }
@@ -142,8 +148,8 @@ final class ProfanityBuilder
     public function build(): Profanity
     {
         $sources = $this->sources;
-        [$dictionary, $origins] = $this->buildDictionary();
-        $onCompileError = function (string $kind, string $pattern, string $reason) use ($origins, $sources): void {
+        [$dictionary, $origins, $groups, $excluded] = $this->buildDictionary();
+        $onCompileError = function (string $kind, string $pattern, string $reason) use (&$origins, $sources): void {
             $entries = $origins[$kind][$pattern] ?? [];
             if ($entries === []) {
                 throw new ProfanityBuildFailed($reason);
@@ -153,6 +159,8 @@ final class ProfanityBuilder
                 $entry = is_array($original) ? $original : RuleEntries::fromDictionary($kind, $original);
                 $this->invalid($entry, $reason, $key, $sources[$key][1]);
             }
+
+            unset($origins[$kind][$pattern]);
         };
         $regexSources = array_map(static fn (array $entries): array => $entries[0], $origins['patterns'] ?? []);
         $wildcards = array_map(strval(...), array_keys($origins['wildcards'] ?? []));
@@ -166,23 +174,49 @@ final class ProfanityBuilder
         $phrasePipeline = new ProfanityPhrasePipeline($normalizer, $dictionary, $mask, $onCompileError);
 
         try {
-            $filterPipeline = new ProfanityFilterPipeline($normalizer, $dictionary, [
+            $filterPipeline = new ProfanityFilterPipeline(
+                $normalizer,
+                $dictionary,
                 new ProfanityWordFilter($normalizer, $dictionary),
                 $patternFilter,
                 new ProfanityRootFilter($normalizer, $dictionary),
-            ], $maxPatternTokenLength, $mask);
+                $maxPatternTokenLength,
+                $mask,
+            );
         } catch (ProfanityMatchFailed $error) {
             throw new ProfanityBuildFailed($error->getMessage(), $error);
         }
 
-        return new Profanity($phrasePipeline, $filterPipeline);
+        foreach ($origins as $kind => $patterns) {
+            foreach ($patterns as $pattern => $rows) {
+                foreach ($rows as $slot => [$key, $original]) {
+                    // The regex filter already owns the first source for each fragment.
+                    if ($kind === 'patterns' && $slot === 0) {
+                        continue;
+                    }
+                    ($groups[$kind][$key] ??= new RuleRows)->add((string) $pattern, $original);
+                }
+            }
+        }
+        if (count($regexSources) !== count($origins['patterns'] ?? [])) {
+            $regexSources = array_intersect_key($regexSources, $origins['patterns'] ?? []);
+        }
+
+        $keys = array_map(strval(...), array_keys($sources));
+
+        return new Profanity(
+            $phrasePipeline, $filterPipeline,
+            new RuleSnapshot($normalizer, $groups, $regexSources, $excluded, $keys),
+        );
     }
 
-    /** @return array{ArrayDictionary, array<string, array<non-empty-list<array{string, string|array<mixed>}>>>} */
+    /** @return array{ArrayDictionary, Origins, Groups, Origins} */
     private function buildDictionary(): array
     {
         $entries = [];
         $origins = [];
+        $groups = [];
+        $excluded = [];
 
         foreach ($this->sources as $key => [$source, $onInvalid]) {
             if ($source instanceof ProfanityDictionaryContract) {
@@ -195,17 +229,21 @@ final class ProfanityBuilder
                         }
 
                         $value = $kind === 'patterns' ? $pattern : trim($pattern);
-                        if ($this->isExcluded($kind, $value)) {
+                        $originKind = $kind === 'exceptions' && str_contains($value, '*') ? 'wildcardExceptions' : $kind;
+                        $exclusion = $this->exclusion($kind, $value);
+                        if ($exclusion !== null) {
+                            $excluded[$originKind][$value] = [['except', $exclusion]];
+
                             continue;
                         }
 
-                        if ($kind === 'patterns') {
-                            $origins[$kind][$value][] = [(string) $key, $pattern];
+                        if (in_array($originKind, ['patterns', 'wildcards', 'phrases'], true)) {
+                            $origins[$originKind][$value][] = [(string) $key, $pattern];
                         } else {
+                            ($groups[$originKind][$key] ??= new RuleRows)->add($value, $pattern);
+                        }
+                        if ($kind !== 'patterns') {
                             $entries[$kind][] = $value;
-                            if ($kind === 'phrases') {
-                                $origins[$kind][$value][] = [(string) $key, $pattern];
-                            }
                         }
                     }
                 }
@@ -223,17 +261,25 @@ final class ProfanityBuilder
                 if ($this->isValid($rule, (string) $key, $onInvalid)) {
                     [$kind, $pattern, $type] = RuleEntries::dictionaryEntry($rule);
 
-                    if ($this->isExcluded($kind, $pattern)) {
+                    $originKind = match (true) {
+                        $kind === 'exceptions' && str_contains($pattern, '*') => 'wildcardExceptions',
+                        $kind === 'patterns' && $type === ProfanityPatternType::Wildcard => 'wildcards',
+                        default => $kind,
+                    };
+                    $exclusion = $this->exclusion($kind, $pattern);
+                    if ($exclusion !== null) {
+                        $excluded[$originKind][$pattern] = [['except', $exclusion]];
+
                         continue;
                     }
 
+                    if (in_array($originKind, ['patterns', 'wildcards', 'phrases'], true)) {
+                        $origins[$originKind][$pattern][] = [(string) $key, $rule];
+                    } else {
+                        ($groups[$originKind][$key] ??= new RuleRows)->add($pattern, $rule);
+                    }
                     if ($kind !== 'patterns') {
                         $entries[$kind][] = $pattern;
-                    }
-
-                    if ($kind === 'phrases' || $kind === 'patterns') {
-                        $originKind = $type === ProfanityPatternType::Wildcard ? 'wildcards' : $kind;
-                        $origins[$originKind][$pattern][] = [(string) $key, $rule];
                     }
                 }
             }
@@ -247,7 +293,10 @@ final class ProfanityBuilder
         foreach ($this->allowed as [$patterns, $onInvalid]) {
             foreach ($patterns as $pattern) {
                 if ($this->isValid(RuleEntries::allowEntry($pattern), 'allow', $onInvalid)) {
-                    $entries['exceptions'][] = trim($pattern);
+                    $value = trim($pattern);
+                    $entries['exceptions'][] = $value;
+                    $kind = str_contains($value, '*') ? 'wildcardExceptions' : 'exceptions';
+                    ($groups[$kind]['allow'] ??= new RuleRows)->add($value, $pattern);
                 }
             }
         }
@@ -256,12 +305,14 @@ final class ProfanityBuilder
             ksort($origins['patterns'], SORT_STRING);
         }
 
-        return [ArrayDictionary::fromArray($entries), $origins];
+        return [ArrayDictionary::fromArray($entries), $origins, $groups, $excluded];
     }
 
-    private function isExcluded(string $kind, string $pattern): bool
+    private function exclusion(string $kind, string $pattern): ?string
     {
-        return isset($this->excluded[$kind]) && isset($this->excluded[$kind][self::exclusionKey($kind, $pattern)]);
+        return isset($this->excluded[$kind])
+            ? ($this->excluded[$kind][self::exclusionKey($kind, $pattern)] ?? null)
+            : null;
     }
 
     private static function exclusionKey(string $kind, string $pattern): string

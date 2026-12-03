@@ -2,9 +2,13 @@
 
 namespace ApiMedia\Profanity;
 
+use ApiMedia\Profanity\Contracts\ExplainsProfanity;
 use ApiMedia\Profanity\Contracts\ProfanityContract;
 use ApiMedia\Profanity\Contracts\ProfanityPipelineContract;
 use ApiMedia\Profanity\Dictionaries\RussianDictionary;
+use ApiMedia\Profanity\Internal\HitCollector;
+use ApiMedia\Profanity\Internal\RuleCatalog;
+use ApiMedia\Profanity\Internal\RuleSnapshot;
 use ApiMedia\Profanity\Pipelines\ProfanityFilterPipeline;
 use ApiMedia\Profanity\Pipelines\ProfanityPhrasePipeline;
 use Closure;
@@ -19,12 +23,15 @@ use Closure;
  * This architecture allows flexible pipeline composition while keeping
  * the orchestration logic simple and explicit.
  */
-final class Profanity implements ProfanityContract
+final class Profanity implements ExplainsProfanity, ProfanityContract
 {
-    /** @internal Use builder() or fromRules(). */
+    /**
+     * @internal Use builder() or fromRules().
+     */
     public function __construct(
         private ProfanityPipelineContract $phrasePipeline,
         private ProfanityPipelineContract $filterPipeline,
+        private ?RuleSnapshot $ruleSnapshot = null,
     ) {}
 
     public static function builder(): ProfanityBuilder
@@ -40,7 +47,7 @@ final class Profanity implements ProfanityContract
 
     public function filter(string $text): string
     {
-        return $this->process(mb_scrub($text, 'UTF-8'));
+        return $this->process(mb_scrub($text, 'UTF-8'), null);
     }
 
     public function contains(string $text): bool
@@ -48,10 +55,17 @@ final class Profanity implements ProfanityContract
         $text = mb_scrub($text, 'UTF-8');
 
         // Removing a matched span always changes the text, even with an identity mask.
-        return $this->process($text, static fn (string $original): string => '') !== $text;
+        return $this->process($text, null, static fn (string $original): string => '') !== $text;
     }
 
-    private function process(string $text, ?Closure $mask = null): string
+    public function explain(string $text): ProfanityReport
+    {
+        $sink = new HitCollector($text, $this->ruleSnapshot?->catalog() ?? new RuleCatalog(new ProfanityNormalizer));
+
+        return $sink->report($this->process(mb_scrub($text, 'UTF-8'), $sink));
+    }
+
+    private function process(string $text, ?HitCollector $sink, ?Closure $mask = null): string
     {
         if ($text === '') {
             return $text;
@@ -63,7 +77,9 @@ final class Profanity implements ProfanityContract
             return $this->phrasePipeline->process(
                 $text,
                 $mask,
-                static fn (string $unmasked): string => $tokenPipeline->process($unmasked, $mask),
+                static fn (string $unmasked, int $position = 0): string => $tokenPipeline->process($unmasked, $mask, $sink, $position),
+                $sink,
+                $sink !== null ? $tokenPipeline->inspectMasked(...) : null,
             );
         }
 

@@ -47,7 +47,8 @@ final class RuleValidator
             return 'pattern must not exceed '.self::MAX_PATTERN_LENGTH.' UTF-8 characters.';
         }
 
-        $key = serialize([$patternType->value, $effect, $pattern]);
+        // Only the free-form pattern can contain a separator.
+        $key = $patternType->value."\0".$effect."\0".$pattern;
 
         if (array_key_exists($key, self::$results)) {
             return self::$results[$key];

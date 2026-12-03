@@ -41,6 +41,7 @@ class ProfanityTest extends TestCase
     {
         foreach ((array) $text as $value) {
             $this->assertEquals($value, $this->service->filter($value));
+            $this->assertSame($this->service->filter($value), $this->service->explain($value)->masked);
         }
     }
 
@@ -48,6 +49,7 @@ class ProfanityTest extends TestCase
     {
         foreach ((array) $text as $value) {
             $this->assertNotEquals($value, $this->service->filter($value));
+            $this->assertSame($this->service->filter($value), $this->service->explain($value)->masked);
         }
     }
 
